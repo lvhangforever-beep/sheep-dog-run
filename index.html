@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>牧场互动 · 黑脸小羊（p5.js）</title>
+  <!-- 优先使用同目录的 p5.min.js，离线也能运行 -->
+  <script src="p5.min.js"></script>
+  <script>
+    /* 本地库缺失时自动回退到 CDN */
+    if (typeof p5 === 'undefined') {
+      document.write('<script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"><\/script>');
+    }
+  </script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #12190f;
+    }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <script src="sketch.js"></script>
+</body>
+</html>
