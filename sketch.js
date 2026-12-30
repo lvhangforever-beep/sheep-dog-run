@@ -1,834 +1,699 @@
-/* ============================================================
-   牧场互动 · 黑脸小羊（p5.js 版）
-   ------------------------------------------------------------
-   运行环境：Processing 的 p5.js 模式 / p5.js Web Editor
-   目录结构：
-     meadow-sheep-p5/
-       ├─ index.html
-       └─ sketch.js
-   交互：
-     1 撒草模式 · 点击草坡投放草堆
-     2 牧羊犬模式 · 鼠标拖动放牧，羊边跑边消化
-     0 / 空格 回到默认漫步
-     R 重置场景
-   ============================================================ */
+/* =========================================================
+ * 牧场互动 · p5.js 版
+ * 黑脸小羊 / 分散走动 / 撒草喂食 / 牧羊犬驱赶
+ * 纯 p5.js 全局模式写法，可直接放进 Processing 的 p5.js Mode 运行
+ * ========================================================= */
 
 let sheep = [];
 let flowers = [];
 let clouds = [];
-let grassPiles = [];
+let grassBlobs = [];
 let particles = [];
 
-let mode = 0;                 // 0 默认漫步 / 1 撒草 / 2 牧羊犬
+let mode = 0;                 // 0 观赏  1 撒草  2 牧羊犬
 let totalFeedCount = 0;
 let fullSheepCount = 0;
 
-let bgLayer = null;           // 天空 + 远山 + 草坡 + 纹理的静态图层
-let bgTimer = null;
+let bgLayer = null;
+let scl = 1;                  // 全局尺寸系数
+let uiButtons = [];
+let dogPos;
+let lastPlaceTime = -9999;
 
-let S = 1;                    // 全局视觉缩放（基于画布尺寸）
-let uiH = 44;                 // 顶部提示条高度
+const SHEEP_COUNT = 7;
+const MAX_BLOBS = 5;
+const MAX_EAT = 12;
 
-const SHEEP_N = 7;
-const MAX_PILES = 6;
-const FONT = '"PingFang SC","Microsoft YaHei","Hiragino Sans GB","Noto Sans SC",sans-serif';
-
-/* ============================================================
-   生命周期
-   ============================================================ */
-
+// ---------------------------------------------------------
+// 基础
+// ---------------------------------------------------------
 function setup() {
   createCanvas(windowWidth, windowHeight);
-  pixelDensity(Math.min(2, window.devicePixelRatio || 1));
+  pixelDensity(Math.min(2, displayDensity()));
+  smooth();
+  noStroke();
   noCursor();
-  textFont(FONT);
+  textFont('system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", Arial, sans-serif');
+
   computeScale();
-  spawnClouds();
-  buildBackground();
-  spawnFlowers();
-  spawnSheep();
+  rebuildBackground();
+  initSheep();
+  initFlowers();
+  initClouds();
+
+  dogPos = createVector(width * 0.5, height * 0.5);
 }
 
 function draw() {
-  image(bgLayer, 0, 0, width, height);
+  if (bgLayer) image(bgLayer, 0, 0);
 
-  // 云
-  for (let c of clouds) {
+  for (const c of clouds) {
     c.update();
     c.display();
   }
 
-  // 草堆
-  for (let i = grassPiles.length - 1; i >= 0; i--) {
-    const p = grassPiles[i];
-    p.update();
-    if (p.life <= 0) grassPiles.splice(i, 1);
-    else p.display();
-  }
-
-  // 花
-  for (let f of flowers) {
+  for (const f of flowers) {
     f.update(mouseX, mouseY);
     f.display();
   }
 
-  // 羊群：先统一更新，再统一绘制
-  for (let s of sheep) s.update(sheep);
+  updateDog();
+  drawGrassBlobs();
 
-  let curFull = 0;
-  for (let s of sheep) {
+  fullSheepCount = 0;
+  for (const s of sheep) {
+    s.update();
     s.display();
-    if (s.full) curFull++;
+    if (s.full) fullSheepCount++;
   }
-  fullSheepCount = curFull;
 
-  // 粒子
   updateParticles();
-
-  // 光标
-  if (mode === 1) drawCursorGrass(mouseX, mouseY);
-  else if (mode === 2) drawCursorDog(mouseX, mouseY);
-  else drawCursorDot(mouseX, mouseY);
-
-  drawHUD();
+  drawUI();
+  drawPointer();
 }
 
-function windowResized() {
-  resizeCanvas(windowWidth, windowHeight);
-  computeScale();
-  layoutAfterResize();
-  if (bgTimer) clearTimeout(bgTimer);
-  bgTimer = setTimeout(buildBackground, 150);
-}
-
+// ---------------------------------------------------------
+// 尺寸与背景
+// ---------------------------------------------------------
 function computeScale() {
-  S = constrain(Math.min(width / 1000, height / 750), 0.55, 1.8);
-  uiH = Math.round(constrain(44 * S, 38, 56));
+  scl = constrain(Math.min(width / 1000, height / 750), 0.62, 1.5);
 }
 
-/* 地形：一条从左到右抬升的草坡 */
 function slopeY(x) {
-  return height * 0.40 + (x / Math.max(width, 1)) * height * 0.20 + Math.sin(x * 0.008) * 16 * S;
+  const t = width > 0 ? x / width : 0;
+  return height * 0.40 + t * height * 0.19 + Math.sin(t * 8.2) * height * 0.024;
 }
 
-/* ============================================================
-   初始化
-   ============================================================ */
-
-function spawnClouds() {
-  clouds = [];
-  for (let i = 0; i < 12; i++) {
-    clouds.push(new Cloud(
-      random(width),
-      random(20, height * 0.30),
-      random(0.6, 1.35),
-      random(0.08, 0.30)
-    ));
-  }
+function pseudoRandom(seed) {
+  let s = seed >>> 0;
+  return function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
 }
 
-function spawnFlowers() {
-  flowers = [];
-  const n = 10;
-  for (let i = 0; i < n; i++) {
-    const x = map(i, 0, n - 1, 70 * S, width - 70 * S) + random(-26, 26) * S;
-    const dy = random(40, 165);
-    flowers.push(new Flower(constrain(x, 40, width - 40), slopeY(x) + dy * S, random(0.55, 0.85), dy));
-  }
-}
-
-function spawnSheep() {
-  sheep = [];
-  const minGap = 168 * S;
-  for (let i = 0; i < SHEEP_N; i++) {
-    let x = width * 0.5;
-    let y = height * 0.65;
-    // 出生点采样：尽量互相分开
-    for (let attempt = 0; attempt < 220; attempt++) {
-      x = random(90 * S, width - 90 * S);
-      const lo = slopeY(x) + 70 * S;
-      const hi = height - 100 * S;
-      if (hi <= lo) continue;
-      y = random(lo, hi);
-      let ok = true;
-      for (let s of sheep) {
-        if (dist(x, y, s.pos.x, s.pos.y) < minGap) { ok = false; break; }
-      }
-      if (ok) break;
-    }
-    sheep.push(new Sheep(x, y));
-  }
-  for (let s of sheep) s.pickTarget(sheep);
-}
-
-function layoutAfterResize() {
-  for (let f of flowers) {
-    f.x = constrain(f.x, 40, width - 40);
-    f.y = slopeY(f.x) + f.dy * S;
-  }
-  for (let s of sheep) {
-    const sz = s.size;
-    s.pos.x = constrain(s.pos.x, 60 * sz, width - 60 * sz);
-    const lo = slopeY(s.pos.x) + 50 * sz;
-    const hi = Math.max(lo, height - 74 * sz);
-    s.pos.y = constrain(s.pos.y, lo, hi);
-    s.pickTarget(sheep);
-  }
-  grassPiles = [];
-  particles = [];
-}
-
-/* ============================================================
-   静态背景烘焙：天空 / 远山 / 草坡 / 草点 / 草丛 / 碎花
-   ============================================================ */
-
-function buildBackground() {
+function rebuildBackground() {
   if (bgLayer) bgLayer.remove();
-  const g = createGraphics(width, height);
-  g.pixelDensity(1);
-  g.noStroke();
+  bgLayer = createGraphics(width, height);
+  bgLayer.pixelDensity(1);
+  bgLayer.noStroke();
 
-  // --- 天空渐变 ---
-  const skyBottom = height * 0.64;
-  const skyTopCol = color(160, 216, 245);
-  const skyBotCol = color(230, 247, 253);
-  for (let y = 0; y < skyBottom; y += 2) {
-    const t = y / skyBottom;
-    g.stroke(lerpColor(skyTopCol, skyBotCol, t));
-    g.strokeWeight(2);
-    g.line(0, y, width, y);
+  // 天空
+  const skyTop = color(146, 206, 238);
+  const skyBottom = color(230, 247, 253);
+  const skyH = height * 0.62;
+  for (let y = 0; y < skyH; y += 2) {
+    const t = y / skyH;
+    bgLayer.stroke(lerpColor(skyTop, skyBottom, t));
+    bgLayer.strokeWeight(2);
+    bgLayer.line(0, y, width, y);
   }
-  g.noStroke();
+  bgLayer.noStroke();
 
-  // --- 远山（两层） ---
-  drawRidge(g, height * 0.305, 26 * S, color(188, 220, 200, 215));
-  drawRidge(g, height * 0.345, 17 * S, color(166, 206, 176, 228));
+  // 太阳
+  const sunX = width * 0.82;
+  const sunY = height * 0.13;
+  for (let i = 5; i >= 1; i--) {
+    bgLayer.fill(255, 250, 215, 12);
+    bgLayer.ellipse(sunX, sunY, 70 * scl * i, 70 * scl * i);
+  }
+  bgLayer.fill(255, 252, 232, 235);
+  bgLayer.ellipse(sunX, sunY, 76 * scl, 76 * scl);
 
-  // --- 草坡 ---
-  const grassTop = color(170, 212, 64);
-  const grassDeep = color(56, 126, 38);
-  for (let x = 0; x < width; x += 3) {
+  drawHills(bgLayer);
+
+  // 草坡
+  const light = color(174, 216, 68);
+  const dark = color(56, 126, 40);
+  for (let x = 0; x < width; x += 4) {
     const top = slopeY(x);
-    for (let y = top; y < height; y += 5) {
-      const t = constrain(((y - top) / Math.max(height - top, 1)) * 1.12, 0, 1);
-      g.stroke(lerpColor(grassTop, grassDeep, t));
-      g.strokeWeight(6);
-      g.line(x, y, x + 3, y);
+    for (let y = top; y < height; y += 4) {
+      const t = (y - top) / Math.max(1, height - top);
+      bgLayer.stroke(lerpColor(light, dark, constrain(t * 1.12, 0, 1)));
+      bgLayer.strokeWeight(4.5);
+      bgLayer.line(x, y, x + 4, y);
     }
   }
-  g.noStroke();
+  bgLayer.noStroke();
 
-  // --- 草点 ---
-  randomSeed(1234);
-  for (let i = 0; i < 9000; i++) {
-    const x = random(width);
-    const y = random(height);
+  // 草纹理
+  const rnd = pseudoRandom(20241230);
+  const dotCount = Math.floor(9000 * (width * height) / (1000 * 750));
+  for (let i = 0; i < dotCount; i++) {
+    const x = rnd() * width;
     const top = slopeY(x);
-    if (y <= top + 5) continue;
-    const depth = (y - top) / Math.max(height - top, 1);
-    if (random(1) < depth * 0.45) continue;
-    g.fill(74 + random(-22, 24), 148 + random(-32, 38), 42 + random(-16, 18), random(45, 125));
-    const r = random(1.4, 3.1);
-    g.ellipse(x, y, r, r * random(0.7, 1.3));
+    const y = top + rnd() * (height - top);
+    const depth = (y - top) / Math.max(1, height - top);
+    if (rnd() < depth * 0.45) continue;
+    bgLayer.fill(58 + rnd() * 40, 138 + rnd() * 72, 38 + rnd() * 34, 40 + rnd() * 70);
+    const s = (1.3 + rnd() * 1.9) * scl;
+    bgLayer.ellipse(x, y, s, s * (0.7 + rnd() * 0.6));
   }
 
-  // --- 草丛 ---
-  randomSeed(77);
-  g.strokeCap(ROUND);
+  // 草丛
+  const tuftRnd = pseudoRandom(5511);
   for (let i = 0; i < 170; i++) {
-    const x = random(width);
-    const top = slopeY(x) + 14 * S;
-    if (top > height - 12) continue;
-    const y = random(top, height);
-    const sc = random(0.7, 1.3) * S;
-    g.push();
-    g.translate(x, y);
-    g.scale(sc);
-    g.stroke(52, 112, 44, 190);
-    g.strokeWeight(2.2);
-    for (let k = 0; k < 4; k++) {
-      const a = map(k, 0, 3, -0.7, 0.7);
-      const len = random(10, 18);
-      g.line(0, 0, Math.sin(a) * len, -Math.cos(a) * len);
-    }
-    g.pop();
+    const x = tuftRnd() * width;
+    const top = slopeY(x);
+    const y = top + 10 + tuftRnd() * Math.max(1, height - top - 16);
+    if (y > height - 6) continue;
+    drawTuft(bgLayer, x, y, (0.7 + tuftRnd() * 0.7) * scl, tuftRnd);
   }
 
-  // --- 小碎花 ---
-  randomSeed(31);
-  for (let i = 0; i < 34; i++) {
-    const x = random(width);
-    const y0 = slopeY(x) + 30 * S;
-    if (y0 > height - 26) continue;
-    const y = random(y0, height - 16);
-    g.push();
-    g.translate(x, y);
-    g.noStroke();
-    g.fill(252, 244, 196, 205);
-    for (let k = 0; k < 5; k++) {
-      g.rotate(TWO_PI / 5);
-      g.ellipse(4.6 * S, 0, 6.4 * S, 4.4 * S);
-    }
-    g.fill(255, 202, 96);
-    g.ellipse(0, 0, 4.6 * S, 4.6 * S);
-    g.pop();
+  // 草地小碎花
+  const tinyRnd = pseudoRandom(7788);
+  for (let i = 0; i < 28; i++) {
+    const x = 20 + tinyRnd() * (width - 40);
+    const top = slopeY(x);
+    const y = top + 24 + tinyRnd() * Math.max(1, height - top - 44);
+    if (y > height - 16) continue;
+    drawTinyFlower(bgLayer, x, y, scl);
   }
-
-  bgLayer = g;
-  randomSeed(Math.floor(Math.random() * 9973));
 }
 
-function drawRidge(g, baseY, amp, col) {
-  g.push();
+function drawHills(g) {
   g.noStroke();
-  g.fill(col);
-  g.beginShape();
-  g.vertex(0, baseY);
-  for (let x = 0; x <= width; x += 26) {
-    const y = baseY + Math.sin(x * 0.0042 + 1.1) * amp + Math.sin(x * 0.011 + 0.4) * amp * 0.42;
-    g.vertex(x, y);
+  for (let layer = 0; layer < 2; layer++) {
+    g.fill(layer === 0 ? color(178, 216, 200, 165) : color(142, 198, 152, 175));
+    g.beginShape();
+    g.vertex(0, height);
+    for (let x = 0; x <= width; x += 12) {
+      const y = height * (0.34 + layer * 0.05)
+        - Math.sin((x / width) * 3.1 + layer * 1.7) * height * 0.045
+        - Math.sin((x / width) * 8.4 + layer) * height * 0.018;
+      g.vertex(x, y);
+    }
+    g.vertex(width, height);
+    g.endShape(CLOSE);
   }
-  g.vertex(width, baseY);
-  g.vertex(width, height * 0.55);
-  g.vertex(0, height * 0.55);
-  g.endShape(CLOSE);
+}
+
+function drawTuft(g, x, y, s, rnd) {
+  g.push();
+  g.translate(x, y);
+  g.scale(s);
+  g.stroke(58, 118, 46, 200);
+  g.strokeWeight(2.2);
+  g.noFill();
+  for (let i = 0; i < 4; i++) {
+    const ang = map(i, 0, 3, -0.7, 0.7);
+    const len = 10 + (rnd ? rnd() : 0.5) * 8;
+    g.line(0, 0, Math.sin(ang) * len, -Math.cos(ang) * len);
+  }
+  g.pop();
+  g.noStroke();
+}
+
+function drawTinyFlower(g, x, y, s) {
+  g.push();
+  g.translate(x, y);
+  g.scale(s);
+  g.noStroke();
+  g.fill(250, 242, 184, 215);
+  for (let i = 0; i < 5; i++) {
+    g.rotate(TWO_PI / 5);
+    g.ellipse(5, 0, 7, 5);
+  }
+  g.fill(255, 200, 90);
+  g.ellipse(0, 0, 5, 5);
   g.pop();
 }
 
-/* ============================================================
-   云
-   ============================================================ */
-
-class Cloud {
-  constructor(x, y, s, v) {
-    this.x = x;
-    this.y = y;
-    this.s = s;
-    this.v = v;
+// ---------------------------------------------------------
+// 小羊
+// ---------------------------------------------------------
+function initSheep() {
+  sheep = [];
+  const narrow = width < 620;
+  const cols = narrow ? 3 : 4;
+  const rows = narrow ? 3 : 2;
+  const cells = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) cells.push([c, r]);
   }
+  shuffle(cells, true);
 
-  update() {
-    this.x += this.v * S;
-    const w = 240 * this.s * S;
-    if (this.x > width + w) {
-      this.x = -w;
-      this.y = random(20, height * 0.30);
-    }
-  }
-
-  display() {
-    push();
-    translate(this.x, this.y);
-    scale(this.s * S);
-    noStroke();
-    fill(255, 255, 255, 218);
-    ellipse(-40, 10, 70, 45);
-    ellipse(-10, -5, 85, 60);
-    ellipse(30, 0, 90, 65);
-    ellipse(65, 12, 70, 45);
-    ellipse(10, 18, 100, 40);
-    fill(255, 255, 255, 165);
-    ellipse(0, 22, 120, 36);
-    pop();
+  for (let i = 0; i < SHEEP_COUNT; i++) {
+    const cell = cells[i % cells.length];
+    const cw = width / cols;
+    const cx = (cell[0] + 0.5) * cw + random(-cw * 0.16, cw * 0.16);
+    const topY = slopeY(cx) + 74 * scl;
+    const bottomY = height - 86 * scl;
+    const cy = lerp(topY, Math.max(topY + 20, bottomY), (cell[1] + 0.5) / rows) + random(-12, 12);
+    const s = new Sheep(constrain(cx, 62, width - 62), constrain(cy, topY, Math.max(topY + 20, bottomY)));
+    s.pickTarget();
+    sheep.push(s);
   }
 }
-
-/* ============================================================
-   花：靠近鼠标时缓缓张开
-   ============================================================ */
-
-class Flower {
-  constructor(x, y, scaleF, dy) {
-    this.x = x;
-    this.y = y;
-    this.dy = dy;
-    this.scaleF = scaleF;
-    this.open = 0.12;
-    this.easing = 0.07;
-  }
-
-  update(mx, my) {
-    const radius = 200 * this.scaleF * S;
-    const d = dist(mx, my, this.x, this.y);
-    let target = map(d, 0, radius, 1, 0, true);
-    target = constrain(target, 0, 1);
-    target = lerp(0.08, 1, target);
-    this.open += (target - this.open) * this.easing;
-  }
-
-  display() {
-    push();
-    translate(this.x, this.y);
-    scale(this.scaleF * S);
-    this.stem();
-    this.bloom();
-    pop();
-  }
-
-  stem() {
-    stroke(52, 148, 46);
-    strokeWeight(18);
-    strokeCap(ROUND);
-    line(0, 18, 0, 128);
-    noStroke();
-    fill(52, 148, 46);
-    push();
-    translate(0, 78);
-    rotate(-0.62 - this.open * 0.12);
-    ellipse(-36, 0, 82, 36);
-    pop();
-    push();
-    translate(0, 104);
-    rotate(0.56 + this.open * 0.12);
-    ellipse(36, 0, 82, 36);
-    pop();
-  }
-
-  bloom() {
-    const petals = 4;
-    const spread = map(this.open, 0, 1, 0.1, 1);
-    for (let i = 0; i < petals; i++) {
-      push();
-      rotate(-HALF_PI + map(i, 0, petals, 0, TWO_PI));
-      translate(map(this.open, 0, 1, 14, 46) * spread, 0);
-      const pw = map(this.open, 0, 1, 28, 72);
-      const ph = map(this.open, 0, 1, 34, 86);
-      fill(250, 210, 30);
-      ellipse(0, 0, pw + 12, ph + 12);
-      fill(22, 158, 238);
-      ellipse(0, 0, pw, ph);
-      fill(240, 162, 200);
-      ellipse(0, 0, pw * 0.55, ph * 0.55);
-      fill(250, 220, 82);
-      ellipse(0, -ph * 0.15, pw * 0.18, ph * 0.18);
-      pop();
-    }
-    const core = map(this.open, 0, 1, 22, 40);
-    fill(250, 210, 30);
-    ellipse(0, 0, core, core);
-    fill(255);
-    for (let i = 0; i < 6; i++) {
-      const a = map(i, 0, 6, 0, TWO_PI);
-      ellipse(Math.cos(a) * core * 0.22, Math.sin(a) * core * 0.22, core * 0.12, core * 0.12);
-    }
-  }
-}
-
-/* ============================================================
-   草堆
-   ============================================================ */
-
-class GrassPile {
-  constructor(x, y) {
-    this.x = x;
-    this.y = y;
-    this.life = 1;                 // 1 → 0，约 9 秒自然枯萎
-    this.blades = [];
-    for (let i = 0; i < 9; i++) {
-      this.blades.push({
-        a: map(i, 0, 8, -0.95, 0.95),
-        len: random(15, 28)
-      });
-    }
-  }
-
-  update() {
-    this.life -= 1 / (60 * 9);
-    if (this.life < 0) this.life = 0;
-  }
-
-  display() {
-    const t = constrain(this.life, 0, 1);
-    push();
-    translate(this.x, this.y);
-    scale(S);
-    noStroke();
-    fill(48, 84, 40, 70);
-    ellipse(0, 4, 46, 12);
-
-    const col = lerpColor(color(104, 176, 62), color(198, 178, 76), 1 - t);
-    stroke(col);
-    strokeWeight(3);
-    strokeCap(ROUND);
-    for (let b of this.blades) {
-      const len = b.len * (0.5 + 0.5 * t);
-      line(0, 0, Math.sin(b.a) * len, -Math.cos(b.a) * len);
-    }
-    pop();
-  }
-}
-
-/* ============================================================
-   小羊
-   ============================================================ */
 
 class Sheep {
   constructor(x, y) {
     this.pos = createVector(x, y);
-    this.target = createVector(x, y);
-    this.heading = random(-PI, PI);
+    this.vel = createVector(0, 0);
+    this.heading = random(TWO_PI);
     this.facing = 1;
-    this.baseScale = random(0.72, 0.92);
+    this.baseScale = random(0.72, 0.9);
     this.growth = 0;
-    this.eatenCount = 0;
+    this.walkPhase = random(TWO_PI);
+    this.chewPhase = random(TWO_PI);
+    this.bodyBob = random(TWO_PI);
+    this.headTilt = 0;
+    this.eatCount = 0;
     this.full = false;
-
-    this.eatCd = 0;
-    this.digestCd = 0;
     this.fullTimer = 0;
     this.mehTimer = 0;
     this.flash = 0;
-
-    this.bob = random(TWO_PI);
-    this.headAngle = 0.55;
-    this.legPhase = random(TWO_PI);
-    this.chewPhase = random(TWO_PI);
-    this.retarget = int(random(40, 260));
-
-    // 羊毛纹理在构造时固定，避免每帧随机导致的抖动
-    this.wool = [];
-    for (let i = 0; i < 7; i++) {
-      this.wool.push({ x: random(-28, 28), y: random(-20, 16), r: random(9, 13) });
-    }
+    this.eatCooldown = 0;
+    this.digestCooldown = 0;
+    this.target = null;
+    this.waitTimer = 0;
+    this.fleeing = false;
   }
 
   get size() {
-    return this.baseScale * (1 + this.growth * 0.85) * S;
+    return this.baseScale * (1 + this.growth * 0.55);
   }
 
-  update(flock) {
-    const sz = this.size;
-    let speed = 0.55 * S;
-    let fleeing = false;
-
-    /* --- 牧羊犬驱赶 --- */
-    if (mode === 2) {
-      const d = dist(mouseX, mouseY, this.pos.x, this.pos.y);
-      if (d < 185 * sz) {
-        fleeing = true;
-        this.mehTimer = 14;
-        speed = 3.9 * S;
-        const away = createVector(this.pos.x - mouseX, this.pos.y - mouseY);
-        const ang = away.magSq() > 0.01 ? Math.atan2(away.y, away.x) : random(TWO_PI);
-        this.target.set(
-          this.pos.x + Math.cos(ang) * 300 * S,
-          this.pos.y + Math.sin(ang) * 300 * S
-        );
-        this.target.x = constrain(this.target.x, 60 * S, width - 60 * S);
-        const lo = slopeY(this.target.x) + 50 * sz;
-        this.target.y = constrain(this.target.y, lo, Math.max(lo, height - 72 * sz));
-
-        // 跑动中消化：每约 0.7 秒掉一口
-        if (this.digestCd <= 0) {
-          if (this.eatenCount > 0) {
-            this.eatenCount--;
-            this.growth = Math.max(0, this.growth - 0.075);
-            this.flash = 0.9;
-            if (this.full && this.eatenCount < 8) this.full = false;
-          }
-          this.digestCd = 42;
-        }
-      }
-    }
-
-    /* --- 找草、吃草 --- */
-    let pile = null;
-    if (!fleeing && !this.full) pile = nearestPile(this.pos, 340 * S);
-
-    if (!fleeing) {
-      if (pile) {
-        this.target.set(pile.x, pile.y);
-        const d = dist(this.pos.x, this.pos.y, pile.x, pile.y);
-        if (d < 34 * sz) {
-          speed = 0.10 * S;
-          this.headAngle = lerp(this.headAngle, -0.18, 0.2);
-          this.chewPhase += 0.35;
-          if (this.eatCd <= 0) {
-            pile.life -= 0.20;
-            this.eatenCount++;
-            totalFeedCount++;
-            this.growth = Math.min(1, this.growth + 0.085);
-            this.flash = 1;
-            this.eatCd = 20;
-            spawnParticles(pile.x, pile.y - 8 * S, 2);
-            if (this.eatenCount >= 8) {
-              this.full = true;
-              this.fullTimer = 95;
-            }
-          }
-        } else {
-          speed = 0.95 * S;
-          this.headAngle = lerp(this.headAngle, 0.55, 0.1);
-        }
-        this.retarget = Math.min(this.retarget, 60);
-      } else {
-        this.retarget--;
-        const dT = dist(this.pos.x, this.pos.y, this.target.x, this.target.y);
-        if (dT < 26 * sz) {
-          speed *= 0.08;
-          this.headAngle = lerp(this.headAngle, 0.92, 0.06);   // 低头歇脚
-          this.retarget = Math.min(this.retarget, 40);
-        } else {
-          this.headAngle = lerp(this.headAngle, 0.55, 0.06);
-        }
-        if (this.retarget <= 0) {
-          this.pickTarget(flock);
-          this.retarget = int(random(220, 520));
-        }
-      }
-    }
-
-    /* --- 转向与位移 --- */
-    const want = Math.atan2(this.target.y - this.pos.y, this.target.x - this.pos.x);
-    this.heading = lerpAngle(this.heading, want, fleeing ? 0.2 : 0.05);
-    this.pos.x += Math.cos(this.heading) * speed;
-    this.pos.y += Math.sin(this.heading) * speed;
-
-    /* --- 与同伴保持间距 --- */
-    for (let o of flock) {
-      if (o === this) continue;
-      const dx = this.pos.x - o.pos.x;
-      const dy = this.pos.y - o.pos.y;
-      const d = Math.hypot(dx, dy);
-      const wantD = 46 * sz + 44 * o.size;
-      if (d > 0.01 && d < wantD) {
-        const k = (wantD - d) / wantD * 1.9 * S;
-        this.pos.x += dx / d * k;
-        this.pos.y += dy / d * k;
-      }
-    }
-
-    /* --- 活动范围：按当前体型整体留边 --- */
-    const hw = 52 * sz;
-    const lo = slopeY(this.pos.x) + 46 * sz;
-    const hi = height - 74 * sz;
-    if (this.pos.x < hw) {
-      this.pos.x = hw;
-      this.heading = PI - this.heading;
-      this.retarget = 0;
-    } else if (this.pos.x > width - hw) {
-      this.pos.x = width - hw;
-      this.heading = PI - this.heading;
-      this.retarget = 0;
-    }
-    if (this.pos.y < lo) {
-      this.pos.y = lo;
-      this.heading = -this.heading;
-      this.retarget = 0;
-    } else if (this.pos.y > hi) {
-      this.pos.y = hi;
-      this.heading = -this.heading;
-      this.retarget = 0;
-    }
-
-    /* --- 朝向（头在身体左侧，向右走时水平翻转） --- */
-    this.facing = Math.cos(this.heading) >= 0 ? -1 : 1;
-
-    /* --- 计时器 --- */
-    if (this.eatCd > 0) this.eatCd--;
-    if (this.digestCd > 0) this.digestCd--;
-    if (this.flash > 0) this.flash -= 0.03;
-    if (this.mehTimer > 0) this.mehTimer--;
-    if (this.fullTimer > 0) this.fullTimer--;
-    this.bob += fleeing ? 0.35 : 0.05;
-    this.legPhase += fleeing ? 0.5 : (speed > 0.5 * S ? 0.16 : 0.05);
-  }
-
-  /* 挑一个离同伴远、距离适中、且落在草坡内的落脚点 */
-  pickTarget(flock) {
-    const sz = this.size;
+  pickTarget() {
     let best = null;
-    let bestScore = -1e9;
-    for (let i = 0; i < 20; i++) {
-      const x = random(60 * S, width - 60 * S);
-      const lo = slopeY(x) + 50 * sz;
-      const hi = height - 72 * sz;
-      if (hi <= lo) continue;
-      const y = random(lo, hi);
-      let near = 1e9;
-      for (let o of flock) {
+    let bestScore = -1;
+    const range = Math.min(560, Math.max(width * 0.45, 260));
+    for (let k = 0; k < 26; k++) {
+      let x = this.pos.x + random(-range, range);
+      x = constrain(x, 62, width - 62);
+      const topY = slopeY(x) + 70;
+      const botY = Math.max(topY + 40, height - 90);
+      let y = this.pos.y + random(-260, 260);
+      y = constrain(y, topY, botY);
+
+      let dmin = 1e9;
+      for (const o of sheep) {
         if (o === this) continue;
-        near = Math.min(near, Math.hypot(x - o.pos.x, y - o.pos.y));
+        dmin = Math.min(dmin, dist(x, y, o.pos.x, o.pos.y));
       }
-      const dSelf = Math.hypot(x - this.pos.x, y - this.pos.y);
-      const score = near * 0.9 + Math.min(dSelf, 380 * S) * 0.25;
+      if (dmin === 1e9) dmin = 600;
+      const score = Math.min(dmin, 250) * 1.4 + random(-45, 45);
       if (score > bestScore) {
         bestScore = score;
-        best = { x, y };
+        best = createVector(x, y);
       }
     }
-    if (best) this.target.set(best.x, best.y);
+    this.target = best;
+    this.waitTimer = random(55, 165);
+  }
+
+  update() {
+    const bodyR = 48 * this.size * scl;
+    let desired = createVector(0, 0);
+    let speed = 0;
+    this.fleeing = false;
+
+    // 牧羊犬驱赶
+    if (mode === 2 && mouseIsPressed) {
+      const d = dist(mouseX, mouseY - 42 * scl, this.pos.x, this.pos.y);
+      const r = 210 * scl * (0.8 + this.size * 0.3);
+      if (d < r) {
+        this.fleeing = true;
+        this.mehTimer = 18;
+        let away = p5.Vector.sub(this.pos, createVector(mouseX, mouseY - 42 * scl));
+        if (away.magSq() < 1) away.set(random(-1, 1), random(-1, 1));
+        away.normalize().mult(2.5);
+        desired = away;
+        speed = 2.5;
+
+        if (this.digestCooldown <= 0) {
+          if (this.eatCount > 0) {
+            this.eatCount--;
+            this.growth = Math.max(0, this.growth - 0.05);
+            if (this.eatCount < MAX_EAT) this.full = false;
+            spawnParticles(this.pos.x, this.pos.y - 60 * this.size * scl, color(120, 200, 240), 5);
+          }
+          this.digestCooldown = 24;
+        }
+      }
+    }
+
+    let eating = false;
+    if (!this.fleeing) {
+      // 找最近的草堆
+      let blob = null;
+      let bd = 1e9;
+      for (const b of grassBlobs) {
+        const d = dist(b.x, b.y, this.pos.x, this.pos.y);
+        if (d < bd) {
+          bd = d;
+          blob = b;
+        }
+      }
+
+      if (blob && !this.full && bd < 330 * scl) {
+        const nearR = (44 + 26 * this.size) * scl;
+        if (bd < nearR && blob.bites > 0) {
+          eating = true;
+          this.eat(blob);
+          desired = createVector(0, 0);
+          speed = 0;
+        } else {
+          const dir = p5.Vector.sub(createVector(blob.x, blob.y), this.pos);
+          desired = dir.normalize().mult(1.15);
+          speed = 1.15;
+        }
+      } else {
+        if (!this.target) this.pickTarget();
+        const d = dist(this.pos.x, this.pos.y, this.target.x, this.target.y);
+        if (d < 46 * scl) {
+          this.waitTimer--;
+          if (this.waitTimer <= 0) this.pickTarget();
+        } else {
+          desired = p5.Vector.sub(this.target, this.pos).normalize().mult(0.85);
+          speed = 0.85;
+        }
+      }
+    }
+
+    // 羊与羊互斥：给一个推力，位置修正交给 resolveOverlap
+    let sep = createVector(0, 0);
+    for (const o of sheep) {
+      if (o === this) continue;
+      let dx = this.pos.x - o.pos.x;
+      let dy = this.pos.y - o.pos.y;
+      let d = Math.sqrt(dx * dx + dy * dy);
+      const minD = 46 * (this.size + o.size) * scl;
+      if (d < minD) {
+        if (d < 0.01) {
+          dx = random(-1, 1);
+          dy = random(-1, 1);
+          d = Math.max(0.01, Math.sqrt(dx * dx + dy * dy));
+        }
+        const f = (minD - d) / minD;
+        sep.add(createVector(dx / d, dy / d).mult(f * 1.7));
+      }
+    }
+    desired.add(sep);
+    speed = Math.max(speed, Math.min(1.6, sep.mag() * 1.2));
+
+    if (desired.magSq() > 0.0001) desired.setMag(speed);
+    this.vel.lerp(desired, 0.11);
+    if (this.vel.magSq() > 6.25) this.vel.setMag(2.5);
+
+    this.pos.add(this.vel);
+
+    if (this.vel.mag() > 0.08) {
+      const targetHeading = Math.atan2(this.vel.y, this.vel.x);
+      this.heading = lerpAngle(this.heading, targetHeading, 0.14);
+    }
+    this.facing = Math.cos(this.heading) >= 0 ? 1 : -1;
+
+    // 边界先收一次，互斥修正后再收一次，避免推挤把羊挤出草坡
+    this.clampToField();
+    this.resolveOverlap();
+    this.resolveOverlap();
+    this.clampToField();
+
+    // 动画状态
+    const moving = this.vel.mag() > 0.12;
+    this.walkPhase += moving ? (this.fleeing ? 0.42 : 0.16) : 0.03;
+    this.bodyBob += moving ? 0.12 : 0.05;
+
+    let tiltTarget = 0;
+    if (eating) tiltTarget = 0.55;
+    else if (this.fleeing) tiltTarget = -0.18;
+    this.headTilt = lerp(this.headTilt, tiltTarget, 0.18);
+
+    this.chewPhase += eating ? 0.34 : (this.fleeing ? 0.12 : 0.07);
+
+    if (this.eatCooldown > 0) this.eatCooldown--;
+    if (this.digestCooldown > 0) this.digestCooldown--;
+    if (this.flash > 0) this.flash -= 0.04;
+    if (this.mehTimer > 0) this.mehTimer--;
+    if (this.fullTimer > 0) this.fullTimer--;
+  }
+
+  clampToField() {
+    const halfW = 48 * this.size * scl + 4;
+    if (this.pos.x < halfW) {
+      this.pos.x = halfW;
+      this.vel.x = Math.abs(this.vel.x) * 0.35;
+      this.target = null;
+    }
+    if (this.pos.x > width - halfW) {
+      this.pos.x = width - halfW;
+      this.vel.x = -Math.abs(this.vel.x) * 0.35;
+      this.target = null;
+    }
+    const topLimit = slopeY(this.pos.x) + 50 * this.size * scl + 24;
+    const bottomLimit = height - 42 * this.size * scl - 14;
+    const lo = Math.min(topLimit, bottomLimit - 10);
+    const hi = Math.max(bottomLimit, lo + 10);
+    if (this.pos.y < lo) {
+      this.pos.y = lo;
+      this.vel.y = Math.abs(this.vel.y) * 0.35;
+      this.target = null;
+    }
+    if (this.pos.y > hi) {
+      this.pos.y = hi;
+      this.vel.y = -Math.abs(this.vel.y) * 0.35;
+      this.target = null;
+    }
+  }
+
+  resolveOverlap() {
+    for (const o of sheep) {
+      if (o === this) continue;
+      let dx = this.pos.x - o.pos.x;
+      let dy = this.pos.y - o.pos.y;
+      let d = Math.sqrt(dx * dx + dy * dy);
+      const minD = 46 * (this.size + o.size) * scl;
+      if (d < minD) {
+        if (d < 0.01) {
+          dx = random(-1, 1);
+          dy = random(-1, 1);
+          d = Math.max(0.01, Math.sqrt(dx * dx + dy * dy));
+        }
+        const push = (minD - d) * 0.52;
+        this.pos.x += (dx / d) * push;
+        this.pos.y += (dy / d) * push;
+      }
+    }
+  }
+
+  eat(blob) {
+    if (this.eatCooldown > 0 || this.full) return;
+    this.eatCooldown = 15;
+    this.eatCount = Math.min(MAX_EAT, this.eatCount + 1);
+    this.growth = Math.min(0.72, this.growth + 0.055);
+    this.flash = 1;
+    totalFeedCount++;
+    blob.bites--;
+    blob.life -= 0.05;
+    spawnParticles(blob.x, blob.y - 6, color(255, 214, 102), 3);
+    if (this.eatCount >= MAX_EAT) {
+      this.full = true;
+      this.fullTimer = 95;
+    }
   }
 
   display() {
-    const sz = this.size;
+    const s = this.size * scl;
+    const bob = Math.sin(this.bodyBob) * 1.6 * scl;
 
-    // 地面投影
+    // 影子
     push();
-    translate(this.pos.x, this.pos.y);
-    scale(sz);
     noStroke();
-    fill(62, 104, 44, 88);
-    ellipse(0, 58, 96, 16);
+    fill(52, 84, 42, 70);
+    ellipse(this.pos.x, this.pos.y + 46 * s, 94 * s, 17 * s);
     pop();
 
     push();
-    translate(this.pos.x, this.pos.y);
-    translate(0, Math.sin(this.bob) * 0.9);
-    scale(sz);
+    translate(this.pos.x, this.pos.y + bob);
     scale(this.facing, 1);
 
-    // 四条腿
+    // 腿
+    const swing = Math.sin(this.walkPhase) * (this.fleeing ? 13 : 3) * s;
     stroke(28);
-    strokeWeight(6.5);
+    strokeWeight(7.4 * s);
     strokeCap(ROUND);
-    const swing = Math.sin(this.legPhase) * (this.mehTimer > 0 ? 13 : 2.4);
-    line(-26, 30, -26 + swing, 60);
-    line(26, 30, 26 - swing, 60);
-    line(-11, 34, -11 - swing, 64);
-    line(13, 34, 13 + swing, 64);
-
-    // 毛团身体
+    line(-24 * s, 20 * s, -24 * s + swing, 43 * s);
+    line(24 * s, 20 * s, 24 * s - swing, 43 * s);
+    line(-9 * s, 24 * s, -9 * s - swing, 47 * s);
+    line(11 * s, 24 * s, 11 * s + swing, 47 * s);
     noStroke();
-    fill(246, 240, 228);
-    ellipse(-32, 0, 44, 44);
-    ellipse(-14, -16, 48, 48);
-    ellipse(14, -18, 46, 46);
-    ellipse(35, -4, 42, 42);
-    ellipse(26, 16, 40, 40);
-    ellipse(0, 22, 46, 46);
-    ellipse(-22, 18, 40, 40);
-    ellipse(0, 2, 64, 56);
 
-    // 羊毛卷纹（固定图案）
-    stroke(202, 192, 172);
-    strokeWeight(2);
+    // 羊毛身体
+    fill(246, 242, 232);
+    ellipse(-30 * s, -2 * s, 44 * s, 44 * s);
+    ellipse(-10 * s, -16 * s, 48 * s, 48 * s);
+    ellipse(12 * s, -13 * s, 45 * s, 45 * s);
+    ellipse(29 * s, 1 * s, 42 * s, 42 * s);
+    ellipse(-24 * s, 15 * s, 40 * s, 40 * s);
+    ellipse(0 * s, 17 * s, 46 * s, 42 * s);
+    ellipse(2 * s, -1 * s, 60 * s, 54 * s);
+
+    // 羊毛卷纹（固定位置，不逐帧随机）
+    stroke(216, 208, 192);
+    strokeWeight(1.6 * s);
     noFill();
-    for (let w of this.wool) {
-      arc(w.x, w.y, w.r, w.r, 0, HALF_PI);
+    const curls = [[-20, -12], [-4, -22], [12, -14], [-8, 6], [8, 10], [22, -4]];
+    for (const c of curls) {
+      arc(c[0] * s, c[1] * s, 12 * s, 12 * s, 0, PI);
     }
-
-    // 黑脸羊头
-    push();
-    translate(-44, -8);
-    rotate(this.headAngle + Math.sin(this.chewPhase) * 0.06);
-    if (this.headAngle < 0.3) translate(-2, 2);
-    else translate(-4, 12);
-
-    fill(28);
     noStroke();
-    ellipse(-13, -15, 17, 9);
-    ellipse(11, -15, 15, 9);
-    ellipse(0, 0, 35, 41);
 
+    // 黑脸脑袋
+    push();
+    translate(39 * s, -7 * s);
+    rotate(this.headTilt);
+
+    // 耳朵
+    fill(38);
+    ellipse(-15 * s, -15 * s, 20 * s, 12 * s);
+    ellipse(15 * s, -15 * s, 18 * s, 12 * s);
+
+    // 脸
+    fill(44, 40, 42);
+    ellipse(0, 0, 42 * s, 47 * s);
+
+    // 眼睛
     fill(255);
-    ellipse(-6, -6, 6, 7);
-    ellipse(6, -6, 6, 7);
-    fill(16);
-    ellipse(-6, -6, 3, 4);
-    ellipse(6, -6, 3, 4);
+    ellipse(-7.5 * s, -7 * s, 8.6 * s, 9.6 * s);
+    ellipse(7.5 * s, -7 * s, 8.6 * s, 9.6 * s);
+    fill(18);
+    ellipse(-7.5 * s, -7 * s, 4 * s, 4.6 * s);
+    ellipse(7.5 * s, -7 * s, 4 * s, 4.6 * s);
 
-    if (this.mehTimer > 0) {
-      fill(232, 122, 122);
-      ellipse(0, 11, 9, 11);
-    } else {
-      const open = 4 + Math.sin(this.chewPhase) * 2.4;
-      fill(250, 240, 222);
-      ellipse(0, 12, 7, open);
-      fill(62, 52, 46);
-      ellipse(0, 13 + open * 0.3, 3, 2.5);
+    // 嘴
+    const mouthH = this.fleeing ? 8 * s : Math.max(3 * s, (4 + Math.sin(this.chewPhase) * 2.6) * s);
+    fill(250, 240, 222);
+    ellipse(0, 12 * s, 8.5 * s, mouthH);
+    fill(80, 60, 55);
+    ellipse(0, 13 * s + mouthH * 0.2, 3.4 * s, 2.4 * s);
+
+    // 脸颊红晕（吃草时）
+    if (this.flash > 0) {
+      noStroke();
+      fill(240, 150, 150, 120 * this.flash);
+      ellipse(-12 * s, 6 * s, 10 * s, 7 * s);
+      ellipse(12 * s, 6 * s, 10 * s, 7 * s);
     }
     pop();
 
-    // 长胖的闪光
+    // 吃草冒出的星星
     if (this.flash > 0) {
       push();
-      translate(-40, -70);
+      translate(30 * s, -52 * s);
       noStroke();
-      fill(255, 232, 90, this.flash * 235);
+      fill(255, 228, 90, this.flash * 240);
       for (let i = 0; i < 5; i++) {
         const a = map(i, 0, 5, 0, TWO_PI);
-        ellipse(Math.cos(a) * 14, Math.sin(a) * 14, 5, 5);
+        ellipse(Math.cos(a) * 15 * s, Math.sin(a) * 15 * s, 5 * s, 5 * s);
       }
       pop();
     }
 
-    // “吃饱了~”气泡
-    if (this.fullTimer > 0) {
-      push();
-      translate(0, -86);
-      scale(this.facing, 1);
-      rectMode(CENTER);
-      fill(255, 251, 214, 238);
-      stroke(120, 90, 20);
-      strokeWeight(1.5);
-      rect(0, 0, 80, 28, 8);
-      line(-10, 12, -18, 21);
-      line(-6, 13, -12, 23);
-      rectMode(CORNER);
-      noStroke();
-      fill(92, 62, 12);
-      textAlign(CENTER, CENTER);
-      textSize(14);
-      text('吃饱了~', 0, 0);
-      textAlign(LEFT, BASELINE);
-      pop();
-    }
-
-    // “咩~!”气泡
-    if (this.mehTimer > 0) {
-      push();
-      translate(-52, -66);
-      scale(this.facing, 1);
-      rectMode(CENTER);
-      fill(255, 255, 255, 232);
-      stroke(40);
-      strokeWeight(1.5);
-      rect(0, 0, 54, 32, 9);
-      line(-9, 13, -17, 22);
-      line(-5, 14, -11, 24);
-      rectMode(CORNER);
-      noStroke();
-      fill(30);
-      textAlign(CENTER, CENTER);
-      textSize(15);
-      text('咩~!', 0, 0);
-      textAlign(LEFT, BASELINE);
-      pop();
-    }
-
     pop();
 
-    // 头顶计数（不随体型缩放）
-    push();
+    // 头顶数字
     noStroke();
-    fill(40, 60, 34, 190);
-    textSize(12);
+    fill(20, 40, 20, 165);
     textAlign(CENTER, BASELINE);
-    text(this.eatenCount + (this.full ? ' ✓' : ''), this.pos.x, this.pos.y - 82 * sz);
+    textSize(Math.max(11, 13 * scl));
+    textStyle(BOLD);
+    text(this.eatCount + (this.full ? " ✓" : ""), this.pos.x, this.pos.y - 64 * s);
+    textStyle(NORMAL);
     textAlign(LEFT, BASELINE);
+
+    // 气泡
+    if (this.fullTimer > 0 || this.mehTimer > 0) {
+      const isMeh = this.mehTimer > 0;
+      const label = isMeh ? "咩~!" : "吃饱了~";
+      const by = this.pos.y - (isMeh ? 84 : 78) * s;
+      push();
+      textSize(Math.max(12, 13.5 * scl));
+      const bw = textWidth(label) + 22 * scl;
+      const bh = 27 * scl;
+      noStroke();
+      fill(255, 252, 235, 238);
+      stroke(isMeh ? color(60) : color(150, 110, 25));
+      strokeWeight(1.4 * scl);
+      rect(this.pos.x - bw / 2, by - bh / 2, bw, bh, 9 * scl);
+      noStroke();
+      fill(255, 252, 235, 238);
+      triangle(this.pos.x - 6 * scl, by + bh / 2 - 1, this.pos.x + 5 * scl, by + bh / 2 - 1, this.pos.x - 8 * scl, by + bh / 2 + 8 * scl);
+      fill(isMeh ? color(30) : color(110, 78, 12));
+      textAlign(CENTER, CENTER);
+      text(label, this.pos.x, by);
+      textAlign(LEFT, BASELINE);
+      pop();
+    }
+  }
+}
+
+function lerpAngle(a, b, t) {
+  let diff = b - a;
+  while (diff > PI) diff -= TWO_PI;
+  while (diff < -PI) diff += TWO_PI;
+  return a + diff * t;
+}
+
+// ---------------------------------------------------------
+// 草堆与粒子
+// ---------------------------------------------------------
+function drawGrassBlobs() {
+  for (let i = grassBlobs.length - 1; i >= 0; i--) {
+    const b = grassBlobs[i];
+    b.life -= 0.0018;
+    if (b.life <= 0 || b.bites <= 0) {
+      grassBlobs.splice(i, 1);
+      continue;
+    }
+    push();
+    translate(b.x, b.y);
+    const dry = 1 - b.life;
+    const fresh = color(88, 172, 62);
+    const withered = color(188, 166, 76);
+    const c = lerpColor(fresh, withered, constrain(dry, 0, 1));
+    noStroke();
+    fill(40, 90, 30, 60);
+    ellipse(0, 3, 46, 10);
+    stroke(red(c) * 0.75, green(c) * 0.85, blue(c) * 0.7);
+    strokeWeight(2.6 * scl);
+    strokeCap(ROUND);
+    for (let k = 0; k < 7; k++) {
+      const a = map(k, 0, 6, -0.85, 0.85);
+      const len = (16 + (k % 3) * 6) * scl;
+      line(0, 0, Math.sin(a) * len, -Math.cos(a) * len);
+    }
+    noStroke();
+    fill(red(c) + 24, green(c) + 16, blue(c) + 10);
+    ellipse(-8 * scl, -10 * scl, 6 * scl, 14 * scl);
+    ellipse(9 * scl, -12 * scl, 6 * scl, 13 * scl);
     pop();
   }
 }
 
-/* ============================================================
-   粒子：吃东西时冒爱心 / 星星
-   ============================================================ */
+function placeBlob(x, y) {
+  if (mode !== 1) return;
+  if (y < slopeY(x) + 12) return;
+  if (y > height - 8) return;
+  if (millis() - lastPlaceTime < 140) return;
+  lastPlaceTime = millis();
 
-function spawnParticles(x, y, n) {
+  if (grassBlobs.length >= MAX_BLOBS) grassBlobs.shift();
+  grassBlobs.push({ x, y, life: 1, bites: 6 });
+  spawnParticles(x, y - 8, color(140, 220, 110), 5);
+}
+
+function spawnParticles(x, y, col, n) {
   for (let i = 0; i < n; i++) {
     particles.push({
-      x: x + random(-8, 8) * S,
-      y: y + random(-4, 4) * S,
-      vx: random(-1.0, 1.0) * S,
-      vy: random(-2.3, -1.0) * S,
+      x, y,
+      vx: random(-0.8, 0.8),
+      vy: random(-1.6, -0.6),
       life: 1,
-      heart: random() < 0.55,
-      rot: random(-0.35, 0.35),
-      s: random(0.65, 1.1) * S
+      size: random(3, 6),
+      col
     });
   }
-  if (particles.length > 160) particles.splice(0, particles.length - 160);
 }
 
 function updateParticles() {
@@ -836,249 +701,368 @@ function updateParticles() {
     const p = particles[i];
     p.x += p.vx;
     p.y += p.vy;
-    p.vy += 0.022 * S;
-    p.life -= 0.021;
+    p.vy += 0.01;
+    p.life -= 0.022;
     if (p.life <= 0) {
       particles.splice(i, 1);
       continue;
     }
     push();
-    translate(p.x, p.y);
-    scale(p.s);
-    rotate(p.rot);
     noStroke();
-    if (p.heart) {
-      fill(240, 118, 150, 235 * p.life);
-      beginShape();
-      vertex(0, 3.4);
-      bezierVertex(-7, -3, -3.4, -8.4, 0, -4);
-      bezierVertex(3.4, -8.4, 7, -3, 0, 3.4);
-      endShape(CLOSE);
-    } else {
-      fill(255, 214, 92, 235 * p.life);
-      beginShape();
-      for (let k = 0; k < 10; k++) {
-        const a = -HALF_PI + k * PI / 5;
-        const r = (k % 2 === 0) ? 6 : 2.6;
-        vertex(Math.cos(a) * r, Math.sin(a) * r);
-      }
-      endShape(CLOSE);
+    fill(red(p.col), green(p.col), blue(p.col), 220 * p.life);
+    ellipse(p.x, p.y, p.size * p.life * scl, p.size * p.life * scl);
+    pop();
+  }
+}
+
+// ---------------------------------------------------------
+// 花朵
+// ---------------------------------------------------------
+function initFlowers() {
+  flowers = [];
+  const xs = [0.08, 0.2, 0.33, 0.47, 0.6, 0.72, 0.85, 0.27, 0.53, 0.68];
+  for (const fx of xs) {
+    const x = fx * width + random(-14, 14);
+    const y = slopeY(x) + random(55, 250) * scl;
+    flowers.push(new Flower(x, constrain(y, slopeY(x) + 40, height - 50), random(0.42, 0.66) * scl));
+  }
+}
+
+class Flower {
+  constructor(x, y, scaleF) {
+    this.x = x;
+    this.y = y;
+    this.scaleF = scaleF;
+    this.open = 0.12;
+    this.senseRadius = 220 * scl;
+  }
+
+  update(mx, my) {
+    const d = dist(mx, my, this.x, this.y);
+    let target = map(d, 0, this.senseRadius, 1, 0);
+    target = constrain(target, 0, 1);
+    target = lerp(0.34, 1, target);
+    this.open += (target - this.open) * 0.08;
+  }
+
+  display() {
+    push();
+    translate(this.x, this.y);
+    scale(this.scaleF);
+
+    // 茎与叶
+    stroke(52, 150, 48);
+    strokeWeight(18);
+    strokeCap(ROUND);
+    line(0, 18, 0, 122);
+    noStroke();
+    fill(52, 150, 48);
+    push();
+    translate(0, 74);
+    rotate(-0.6 - this.open * 0.15);
+    ellipse(-34, 0, 78, 34);
+    pop();
+    push();
+    translate(0, 98);
+    rotate(0.55 + this.open * 0.15);
+    ellipse(34, 0, 78, 34);
+    pop();
+
+    // 四瓣花
+    const spread = map(this.open, 0, 1, 0.12, 1);
+    for (let i = 0; i < 4; i++) {
+      push();
+      rotate(-PI / 2 + map(i, 0, 4, 0, TWO_PI));
+      translate(map(this.open, 0, 1, 14, 46) * spread, 0);
+      const pw = map(this.open, 0, 1, 30, 72);
+      const ph = map(this.open, 0, 1, 38, 86);
+      fill(250, 212, 36);
+      ellipse(0, 0, pw + 8, ph + 8);
+      fill(24, 158, 238);
+      ellipse(0, 0, pw, ph);
+      fill(242, 164, 204);
+      ellipse(0, 0, pw * 0.55, ph * 0.55);
+      fill(252, 224, 88);
+      ellipse(0, -ph * 0.15, pw * 0.18, ph * 0.18);
+      pop();
+    }
+    const core = map(this.open, 0, 1, 22, 40);
+    fill(250, 212, 36);
+    noStroke();
+    ellipse(0, 0, core, core);
+    fill(255);
+    for (let i = 0; i < 6; i++) {
+      const a = map(i, 0, 6, 0, TWO_PI);
+      ellipse(Math.cos(a) * core * 0.22, Math.sin(a) * core * 0.22, core * 0.12, core * 0.12);
     }
     pop();
   }
 }
 
-/* ============================================================
-   光标
-   ============================================================ */
+// ---------------------------------------------------------
+// 云
+// ---------------------------------------------------------
+function initClouds() {
+  clouds = [];
+  for (let i = 0; i < 10; i++) {
+    clouds.push(new Cloud(
+      random(width),
+      random(30, height * 0.3),
+      random(0.55, 1.25) * scl,
+      random(0.14, 0.4)
+    ));
+  }
+}
 
-function drawCursorDot(mx, my) {
+class Cloud {
+  constructor(x, y, s, speed) {
+    this.x = x;
+    this.y = y;
+    this.s = s;
+    this.speed = speed;
+  }
+
+  update() {
+    this.x += this.speed;
+    const cloudW = 230 * this.s;
+    if (this.x > width + cloudW) {
+      this.x = -cloudW;
+      this.y = random(30, height * 0.3);
+    }
+  }
+
+  display() {
+    push();
+    translate(this.x, this.y);
+    scale(this.s);
+    noStroke();
+    fill(255, 255, 255, 215);
+    ellipse(-40, 10, 70, 45);
+    ellipse(-10, -6, 86, 60);
+    ellipse(30, 0, 92, 65);
+    ellipse(66, 12, 70, 45);
+    ellipse(10, 18, 100, 40);
+    fill(255, 255, 255, 165);
+    ellipse(0, 22, 122, 36);
+    pop();
+  }
+}
+
+// ---------------------------------------------------------
+// 牧羊犬与指针
+// ---------------------------------------------------------
+function updateDog() {
+  if (mode === 2 && mouseIsPressed) {
+    dogPos.set(mouseX, mouseY - 42 * scl);
+  }
+}
+
+function drawPointer() {
+  if (mode === 2 && mouseIsPressed) {
+    drawDog(dogPos.x, dogPos.y);
+  } else if (mode === 1) {
+    drawGrassCursor(mouseX, mouseY);
+  } else if (mode === 0) {
+    push();
+    translate(mouseX, mouseY);
+    noStroke();
+    fill(255, 255, 255, 220);
+    ellipse(0, 0, 13, 13);
+    fill(45);
+    ellipse(0, 0, 5.4, 5.4);
+    pop();
+  }
+}
+
+function drawDog(x, y) {
   push();
-  translate(mx, my);
+  translate(x, y);
+  scale(0.92 * scl);
   noStroke();
-  fill(255, 255, 255, 225);
-  ellipse(0, 0, 12 * S, 12 * S);
-  fill(42);
-  ellipse(0, 0, 5 * S, 5 * S);
+
+  // 影子
+  fill(70, 60, 35, 60);
+  ellipse(0, 36, 96, 15);
+
+  // 尾巴
+  push();
+  translate(-40, -4);
+  rotate(Math.sin(frameCount * 0.25) * 0.35);
+  stroke(206, 180, 128);
+  strokeWeight(9);
+  strokeCap(ROUND);
+  line(0, 0, -22, -14);
+  pop();
+  noStroke();
+
+  // 身体与腿
+  fill(228, 204, 158);
+  ellipse(-8, 4, 74, 46);
+  stroke(212, 188, 142);
+  strokeWeight(8);
+  strokeCap(ROUND);
+  const legSwing = Math.sin(frameCount * 0.35) * 4;
+  line(-26, 20, -26 + legSwing, 36);
+  line(6, 20, 6 - legSwing, 36);
+  noStroke();
+
+  // 头
+  fill(238, 216, 170);
+  ellipse(28, -8, 46, 42);
+  // 耳朵
+  fill(162, 122, 82);
+  ellipse(14, -27, 16, 22);
+  ellipse(43, -27, 16, 22);
+  // 口鼻
+  fill(250, 242, 222);
+  ellipse(46, -1, 22, 18);
+  fill(55, 42, 34);
+  ellipse(55, -3, 9, 7);
+  // 眼睛
+  fill(35);
+  ellipse(29, -12, 5, 6);
+  ellipse(42, -12, 5, 6);
   pop();
 }
 
-function drawCursorGrass(mx, my) {
+function drawGrassCursor(mx, my) {
   push();
   translate(mx, my);
-  scale(S);
-  stroke(45, 130, 40);
-  strokeWeight(3);
+  stroke(46, 132, 42);
+  strokeWeight(3 * scl);
   strokeCap(ROUND);
   for (let i = 0; i < 5; i++) {
-    const a = map(i, 0, 4, -0.55, 0.55);
-    const len = 22 + (i % 2) * 6;
-    line(0, 8, Math.sin(a) * len, 8 - Math.cos(a) * len);
+    const ang = map(i, 0, 4, -0.55, 0.55);
+    const len = (20 + (i % 2) * 6) * scl;
+    line(0, 8 * scl, Math.sin(ang) * len, (8 - Math.cos(ang) * len / scl * 1) * scl);
   }
   noStroke();
-  fill(122, 200, 62);
-  ellipse(-8, -4, 7, 14);
-  ellipse(8, -5, 7, 14);
-  ellipse(0, -8, 6, 16);
+  fill(126, 204, 66);
+  ellipse(-8 * scl, -4 * scl, 7 * scl, 14 * scl);
+  ellipse(8 * scl, -5 * scl, 7 * scl, 14 * scl);
+  ellipse(0, -8 * scl, 6 * scl, 16 * scl);
   pop();
 }
 
-function drawCursorDog(mx, my) {
-  push();
-  translate(mx, my);
-  scale(0.82 * S);
-  noStroke();
-  fill(70, 62, 36, 70);
-  ellipse(0, 30, 92, 18);
+// ---------------------------------------------------------
+// 界面
+// ---------------------------------------------------------
+function uiUnit() {
+  return Math.max(0.86, scl);
+}
 
-  const wag = Math.sin(frameCount * 0.28) * 0.35;
-  push();
-  rotate(wag);
-  fill(228, 208, 162);
-  stroke(92, 72, 46);
-  strokeWeight(1.6);
-  beginShape();
-  vertex(-38, 10);
-  bezierVertex(-64, 8, -58, -26, -34, -18);
-  bezierVertex(-44, -6, -40, 4, -28, 8);
-  endShape(CLOSE);
-  pop();
-
-  fill(236, 219, 176);
-  stroke(92, 72, 46);
-  strokeWeight(1.6);
-  ellipse(-12, 8, 56, 44);
-  beginShape();
-  vertex(-18, -18);
-  bezierVertex(0, -34, 26, -30, 30, -6);
-  bezierVertex(34, 12, 28, 26, 10, 28);
-  bezierVertex(-6, 30, -22, 22, -22, 4);
-  endShape(CLOSE);
-
-  noFill();
-  stroke(202, 180, 132);
-  strokeWeight(1.2);
+function layoutButtons() {
+  const u = uiUnit();
+  const bw = 108 * u;
+  const bh = 46 * u;
+  const gap = 10 * u;
+  const total = bw * 3 + gap * 2;
+  const x0 = width / 2 - total / 2;
+  const y0 = height - bh - 18 * u;
+  const labels = ["观赏", "撒草", "牧羊犬"];
+  uiButtons = [];
   for (let i = 0; i < 3; i++) {
-    arc(-8 + i * 10, 8, 20, 26, -0.4, 0.9);
+    uiButtons.push({ x: x0 + i * (bw + gap), y: y0, w: bw, h: bh, label: labels[i], value: i });
   }
-
-  fill(239, 223, 181);
-  stroke(92, 72, 46);
-  strokeWeight(1.6);
-  rect(-2, 10, 13, 20, 5);
-  rect(14, 10, 13, 20, 5);
-  ellipse(4, 30, 18, 10);
-  ellipse(20, 30, 18, 10);
-
-  push();
-  translate(8, -30);
-  fill(226, 206, 161);
-  stroke(92, 72, 46);
-  strokeWeight(1.6);
-  beginShape();
-  vertex(-18, -10);
-  bezierVertex(-34, -12, -34, 10, -18, 12);
-  endShape(CLOSE);
-  beginShape();
-  vertex(18, -12);
-  bezierVertex(30, -8, 28, 12, 14, 12);
-  endShape(CLOSE);
-
-  fill(241, 227, 187);
-  ellipse(0, 0, 44, 40);
-  fill(255);
-  ellipse(-8, -4, 12, 12);
-  ellipse(8, -4, 12, 12);
-  fill(30);
-  ellipse(-8, -4, 5, 5);
-  ellipse(8, -4, 5, 5);
-
-  fill(126, 96, 76);
-  stroke(60, 40, 30);
-  strokeWeight(1.5);
-  beginShape();
-  vertex(4, 2);
-  bezierVertex(18, 0, 26, 6, 24, 14);
-  bezierVertex(22, 20, 10, 22, 4, 16);
-  endShape(CLOSE);
-
-  fill(150, 95, 60);
-  stroke(70, 40, 25);
-  rect(16, 8, 16, 14, 4);
-
-  noStroke();
-  fill(232, 132, 122);
-  ellipse(6, 18, 8, 5);
-  pop();
-
-  pop();
 }
 
-/* ============================================================
-   HUD
-   ============================================================ */
+function drawUI() {
+  layoutButtons();
+  const u = uiUnit();
 
-function drawHUD() {
+  // 顶部提示条
+  const barH = 44 * u;
   noStroke();
-  fill(0, 0, 0, 100);
-  rect(0, 0, width, uiH);
-
+  fill(12, 32, 20, 135);
+  rect(0, 0, width, barH);
   fill(255);
-  textSize(constrain(15 * S, 12, 18));
   textAlign(LEFT, CENTER);
-  text('1 撒草 · 2 牧羊犬 · 0 复位 · 点击草坡投放草堆', 18, uiH / 2 + 1);
+  textSize(13.5 * u);
+  const longHint = "点下方按钮切换模式 · 撒草：点草地放草 · 牧羊犬：按住拖动 · 键盘 1 / 2 / 0 也可切换";
+  const shortHint = "点下方按钮切换模式 · 键盘 1 / 2 / 0 同样有效";
+  text(width > 760 ? longHint : shortHint, 14 * u, barH / 2 + 1);
 
-  const pw = constrain(250 * S, 200, 310);
-  const ph = constrain(96 * S, 84, 108);
-  const px = 16;
-  const py = uiH + 12;
+  // 信息面板
+  const pw = 214 * u;
+  const ph = 86 * u;
+  const px = 14 * u;
+  const py = barH + 14 * u;
+  fill(10, 28, 18, 140);
+  rect(px, py, pw, ph, 10 * u);
+  fill(255);
+  textAlign(LEFT, TOP);
+  textSize(13 * u);
+  const lh = 22 * u;
+  text("喂食总次数：" + totalFeedCount, px + 14 * u, py + 13 * u);
+  text("已吃饱小羊：" + fullSheepCount + " / " + sheep.length, px + 14 * u, py + 13 * u + lh);
+  const modeName = mode === 0 ? "观赏" : mode === 1 ? "撒草" : "牧羊犬";
+  text("当前模式：" + modeName, px + 14 * u, py + 13 * u + lh * 2);
 
-  fill(255, 255, 255, 200);
-  rect(px, py, pw, ph, 10);
-
-  fill(48, 64, 48);
-  textAlign(LEFT, BASELINE);
-  textSize(constrain(14 * S, 11.5, 16));
-  text('喂食总次数：' + totalFeedCount, px + 14, py + 26);
-  text('已吃饱小羊：' + fullSheepCount + ' / ' + sheep.length, px + 14, py + 50);
-  text('当前模式：' + (mode === 0 ? '默认漫步' : mode === 1 ? '撒草' : '牧羊犬'), px + 14, py + 74);
-
+  // 底部按钮
+  for (const b of uiButtons) {
+    const active = b.value === mode;
+    noStroke();
+    fill(0, 0, 0, 55);
+    rect(b.x + 2 * u, b.y + 3 * u, b.w, b.h, 12 * u);
+    fill(active ? color(255, 255, 255, 246) : color(16, 44, 28, 190));
+    rect(b.x, b.y, b.w, b.h, 12 * u);
+    if (active) {
+      noFill();
+      stroke(96, 180, 92);
+      strokeWeight(3 * u);
+      rect(b.x, b.y, b.w, b.h, 12 * u);
+      noStroke();
+    }
+    fill(active ? color(28, 74, 38) : color(255));
+    textAlign(CENTER, CENTER);
+    textSize(16 * u);
+    textStyle(active ? BOLD : NORMAL);
+    text(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+    textStyle(NORMAL);
+  }
   textAlign(LEFT, BASELINE);
 }
 
-/* ============================================================
-   交互
-   ============================================================ */
+function hitButton(x, y) {
+  for (const b of uiButtons) {
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+      mode = b.value;
+      return true;
+    }
+  }
+  return false;
+}
 
+// ---------------------------------------------------------
+// 交互
+// ---------------------------------------------------------
 function mousePressed() {
-  if (mouseY < uiH + 10) return;
-  if (mouseX < 16 || mouseX > width - 16) return;
-  if (mode !== 1) return;
-  plantGrass(mouseX, mouseY);
-}
-
-function plantGrass(x, y) {
-  if (grassPiles.length >= MAX_PILES) grassPiles.shift();
-  const yy = constrain(y, slopeY(x) + 8 * S, height - 16 * S);
-  grassPiles.push(new GrassPile(x, yy));
+  if (hitButton(mouseX, mouseY)) return;
+  if (mode === 1) placeBlob(mouseX, mouseY);
 }
 
 function keyPressed() {
-  if (key === '1') mode = 1;
-  else if (key === '2') mode = 2;
-  else if (key === '0' || key === ' ') mode = 0;
-  else if (key === 'r' || key === 'R') resetScene();
+  if (key === "1") mode = 1;
+  else if (key === "2") mode = 2;
+  else if (key === "0" || key === " ") mode = 0;
 }
 
-function resetScene() {
-  totalFeedCount = 0;
-  fullSheepCount = 0;
-  grassPiles = [];
-  particles = [];
-  spawnSheep();
-}
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+  computeScale();
+  rebuildBackground();
+  layoutButtons();
 
-/* ============================================================
-   工具函数
-   ============================================================ */
-
-function nearestPile(pos, maxR) {
-  let best = null;
-  let bd = maxR;
-  for (let p of grassPiles) {
-    if (p.life <= 0.06) continue;
-    const d = dist(pos.x, pos.y, p.x, p.y);
-    if (d < bd) {
-      bd = d;
-      best = p;
-    }
+  for (const f of flowers) {
+    f.x = constrain(f.x, 30, width - 30);
+    f.y = constrain(f.y, slopeY(f.x) + 36, height - 30);
+    f.scaleF = constrain(f.scaleF, 0.4 * scl, 1.2 * scl);
   }
-  return best;
-}
 
-function lerpAngle(a, b, t) {
-  let d = b - a;
-  while (d > PI) d -= TWO_PI;
-  while (d < -PI) d += TWO_PI;
-  return a + d * t;
+  for (const s of sheep) {
+    const r = 50 * s.size * scl;
+    s.pos.x = constrain(s.pos.x, r, width - r);
+    s.pos.y = constrain(s.pos.y, slopeY(s.pos.x) + r, height - r);
+    s.target = null;
+  }
 }
